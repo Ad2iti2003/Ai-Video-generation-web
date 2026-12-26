@@ -38,15 +38,3 @@ Or run only the free browser studio:
 npm run dev
 ```
 
-## Optional: Enable AI Cloud Providers
-
-Copy `.env.example` to `.env` and add only the keys you want to use:
-
-```env
-FAL_KEY=
-REPLICATE_API_TOKEN=
-ELEVENLABS_API_KEY=
-DID_API_KEY=
-```
-
-You can also enter session-only keys inside the app via **Settings (gear icon)**.
