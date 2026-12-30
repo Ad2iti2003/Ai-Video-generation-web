@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type {
   AspectRatio,
+  BackgroundMusicSettings,
   CharacterConfig,
   CloudApiKeys,
   RenderEngine,
@@ -19,6 +20,8 @@ import type {
   ServerProviderStatus,
   SpeechSettings,
   StudioMode,
+  VoicePersonaId,
+  VoiceSource,
 } from './types/studio';
 import { ASPECT_DIMENSIONS } from './types/studio';
 import {
@@ -28,6 +31,13 @@ import {
 } from './assets/samples';
 import { parseActionPrompt } from './utils/promptParser';
 import {
+  detectScriptLanguage,
+  getLanguageBcp47,
+  getSampleTextForPersona,
+  getVoicePersona,
+  resolveSpeechVoice,
+} from './utils/voicePersonas';
+import {
   renderSceneFrame,
   renderTransition,
   type ImageRect,
@@ -35,8 +45,11 @@ import {
 import {
   AudioLipSyncController,
   computeSimulatedMouthOpen,
+  measureAudioDuration,
 } from './engine/audioLipSync';
-import { checkApiHealth } from './engine/api';
+import { BackgroundMusicEngine } from './engine/backgroundMusic';
+import { sanitizeSpeechText } from './utils/textUtils';
+import { checkApiHealth, convertVideoToSocialMp4 } from './engine/api';
 import { EngineBadge, Header } from './components/Header';
 import { LeftPanel } from './components/LeftPanel';
 import { RightPanel } from './components/RightPanel';
@@ -85,14 +98,17 @@ export default function App() {
   const [speech, setSpeech] = useState<SpeechSettings>({
     enabled: true,
     source: 'browser-tts',
+    persona: 'adult-woman',
+    language: 'auto',
     script: defaultAvatar.defaultScript,
     voiceURI: '',
-    pitch: 1.0,
+    pitch: 1.05,
     rate: 1.0,
     audioUrl: null,
     audioFileName: null,
     audioDuration: null,
     elevenVoiceId: 'EXAVITQu4vr4xnSDxMaL',
+    voiceSample: null,
     captions: {
       enabled: true,
       style: 'bold-pop',
@@ -124,6 +140,7 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [editMouthMode, setEditMouthMode] = useState(false);
+  const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
 
   // Cloud & Export State
   const [cloudKeys, setCloudKeys] = useState<CloudApiKeys>({
@@ -143,9 +160,18 @@ export default function App() {
 
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
+  const [exportStage, setExportStage] = useState<'rendering' | 'converting'>('rendering');
   const [exportedUrl, setExportedUrl] = useState<string | null>(null);
+  const [exportedExt, setExportedExt] = useState<'mp4' | 'webm'>('mp4');
   const [exportError, setExportError] = useState<string | null>(null);
   const cancelExportRef = useRef(false);
+
+  const [bgMusic, setBgMusic] = useState<BackgroundMusicSettings>({
+    preset: 'none',
+    volume: 0.14,
+    customUrl: null,
+    customFileName: null,
+  });
 
   // Canvas & Engine Refs
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -154,6 +180,7 @@ export default function App() {
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const lastImageRectRef = useRef<ImageRect | null>(null);
   const audioCtrlRef = useRef<AudioLipSyncController | null>(null);
+  const bgMusicRef = useRef<BackgroundMusicEngine | null>(null);
   const isDraggingMouthRef = useRef(false);
   const lastSpokenKeyRef = useRef<string>('');
   const currentTimeRef = useRef(0);
@@ -161,6 +188,9 @@ export default function App() {
 
   if (!audioCtrlRef.current && typeof window !== 'undefined') {
     audioCtrlRef.current = new AudioLipSyncController();
+  }
+  if (!bgMusicRef.current && typeof window !== 'undefined') {
+    bgMusicRef.current = new BackgroundMusicEngine();
   }
 
   // Derived Duration
@@ -198,6 +228,18 @@ export default function App() {
     void refreshServerStatus();
   }, [refreshServerStatus]);
 
+  useEffect(() => {
+    if (!('speechSynthesis' in window)) return;
+    const syncVoices = () => {
+      setAvailableVoices(window.speechSynthesis.getVoices());
+    };
+    syncVoices();
+    window.speechSynthesis.addEventListener?.('voiceschanged', syncVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener?.('voiceschanged', syncVoices);
+    };
+  }, []);
+
   // Preload active images
   useEffect(() => {
     getOrLoadImage(character.imageUrl);
@@ -211,7 +253,20 @@ export default function App() {
 
   useEffect(() => {
     audioCtrlRef.current?.setMuted(muted);
+    if (muted) bgMusicRef.current?.stop();
   }, [muted]);
+
+  useEffect(() => {
+    bgMusicRef.current?.setVolume(bgMusic.volume);
+  }, [bgMusic.volume]);
+
+  const startMusicIfEnabled = useCallback(() => {
+    if (bgMusic.preset === 'none' || muted) return;
+    const out = audioCtrlRef.current?.getMusicOutput();
+    if (!out || !bgMusicRef.current) return;
+    bgMusicRef.current.attachContext(out.ctx, out.node);
+    bgMusicRef.current.start(bgMusic.preset, bgMusic.customUrl, bgMusic.volume, muted);
+  }, [bgMusic.preset, bgMusic.customUrl, bgMusic.volume, muted]);
 
   // Stop speech cleanly
   const stopAllSpeech = useCallback(() => {
@@ -219,26 +274,159 @@ export default function App() {
       window.speechSynthesis.cancel();
     }
     audioCtrlRef.current?.stopAudio();
+    bgMusicRef.current?.stop();
     lastSpokenKeyRef.current = '';
   }, []);
 
+  const handleAudioTrackReady = useCallback(
+    (source: VoiceSource, url: string, fileName: string) => {
+      setSpeech((prev) => ({
+        ...prev,
+        enabled: true,
+        source,
+        audioUrl: url,
+        audioFileName: fileName,
+      }));
+      void measureAudioDuration(url).then((dur) => {
+        if (!dur) return;
+        const rounded = Math.min(180, Math.max(2, Math.ceil(dur * 2) / 2));
+        setSpeech((prev) =>
+          prev.audioUrl === url ? { ...prev, audioDuration: dur } : prev
+        );
+        if (mode === 'character') {
+          setCharacter((prev) => ({ ...prev, duration: rounded }));
+        }
+      });
+    },
+    [mode]
+  );
+
+  const handleApplyReelPreset = useCallback(() => {
+    stopAllSpeech();
+    setAspectRatio('9:16');
+    setCharacter((prev) => ({
+      ...prev,
+      fitMode: 'cover',
+      motion: 'talking-bob',
+      motionIntensity: 0.7,
+      particles: 'sparkles',
+      vignette: true,
+    }));
+    setSpeech((prev) => ({
+      ...prev,
+      enabled: true,
+      captions: {
+        ...prev.captions,
+        enabled: true,
+        style: 'bold-pop',
+        position: 'bottom',
+        fontSize: 44,
+        accentColor: '#fde047',
+        karaokeHighlight: true,
+      },
+      // Disable cartoon overlay mouth by default so illustrated characters keep their natural face
+      mouthRig: {
+        ...prev.mouthRig,
+        enabled: false,
+        headBobAmount: 0.55,
+      },
+    }));
+    setBgMusic((prev) => ({
+      ...prev,
+      preset: prev.preset === 'none' ? 'warm-acoustic' : prev.preset,
+      volume: prev.volume || 0.14,
+    }));
+    setRightTab('voice');
+    setLastPromptSummary(
+      '9:16 Reel preset ready (1080×1920): full-frame portrait, bold captions, soft music, natural motion.'
+    );
+  }, [stopAllSpeech]);
+
   const speakBrowserText = useCallback(
-    (text: string) => {
-      if (muted || !text.trim() || !('speechSynthesis' in window)) return;
-      window.speechSynthesis.cancel();
-      const utt = new SpeechSynthesisUtterance(text.trim());
-      if (speech.voiceURI) {
-        const match = window.speechSynthesis
-          .getVoices()
-          .find((v) => v.voiceURI === speech.voiceURI);
-        if (match) utt.voice = match;
+    (
+      text: string,
+      overrides?: {
+        personaId?: VoicePersonaId;
+        voiceURI?: string;
+        pitch?: number;
+        rate?: number;
+        language?: string;
+        forceUnmuted?: boolean;
       }
-      utt.pitch = speech.pitch;
-      utt.rate = speech.rate;
+    ) => {
+      if ((!overrides?.forceUnmuted && muted) || !text.trim() || !('speechSynthesis' in window)) {
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const voices = availableVoices.length ? availableVoices : window.speechSynthesis.getVoices();
+      const personaId = overrides?.personaId ?? speech.persona;
+      const persona = getVoicePersona(personaId);
+      const voiceURI = overrides?.voiceURI ?? speech.voiceURI;
+      const language = overrides?.language ?? speech.language;
+      const resolved = resolveSpeechVoice(voices, voiceURI, personaId, language, text);
+
+      const utt = new SpeechSynthesisUtterance(sanitizeSpeechText(text));
+      if (resolved.voice) {
+        utt.voice = resolved.voice;
+        utt.lang = resolved.voice.lang;
+      } else {
+        utt.lang = getLanguageBcp47(resolved.targetLang);
+      }
+      utt.pitch = overrides?.pitch ?? (overrides?.personaId ? persona.pitch : speech.pitch);
+      utt.rate = overrides?.rate ?? (overrides?.personaId ? persona.rate : speech.rate);
       window.speechSynthesis.speak(utt);
     },
-    [muted, speech.voiceURI, speech.pitch, speech.rate]
+    [availableVoices, muted, speech.persona, speech.voiceURI, speech.language, speech.pitch, speech.rate]
   );
+
+  const handleSelectPersona = useCallback((personaId: VoicePersonaId) => {
+    const persona = getVoicePersona(personaId);
+    lastSpokenKeyRef.current = '';
+    setSpeech((prev) => ({
+      ...prev,
+      enabled: true,
+      persona: personaId,
+      pitch: persona.pitch,
+      rate: persona.rate,
+      voiceURI: '',
+      elevenVoiceId: persona.elevenVoiceId,
+    }));
+  }, []);
+
+  const handlePreviewPersona = useCallback(
+    (personaId: VoicePersonaId) => {
+      const persona = getVoicePersona(personaId);
+      const trimmed = speech.script.trim();
+      const targetLang =
+        speech.language && speech.language !== 'auto'
+          ? speech.language
+          : detectScriptLanguage(trimmed);
+      const sampleText = trimmed
+        ? trimmed.slice(0, 140)
+        : getSampleTextForPersona(personaId, targetLang);
+      speakBrowserText(sampleText, {
+        personaId,
+        voiceURI: '',
+        pitch: persona.pitch,
+        rate: persona.rate,
+        language: speech.language,
+        forceUnmuted: true,
+      });
+    },
+    [speech.script, speech.language, speakBrowserText]
+  );
+
+  const handleUsePromptAsScript = useCallback((scriptText: string) => {
+    const cleaned = scriptText.trim();
+    if (!cleaned) return;
+    lastSpokenKeyRef.current = '';
+    setSpeech((prev) => ({
+      ...prev,
+      enabled: true,
+      script: cleaned,
+    }));
+    setRightTab('voice');
+  }, []);
 
   // Determine scene & local progress at any timestamp
   const resolveStoryboardAtTime = useCallback(
@@ -271,6 +459,15 @@ export default function App() {
     [scenes]
   );
 
+  // Derived audio/TTS mode helpers (clone-voice uses MP3 track when cloned, else analyzed local TTS)
+  const usesAudioTrack =
+    speech.enabled &&
+    Boolean(speech.audioUrl) &&
+    speech.source !== 'browser-tts';
+  const usesBrowserTts =
+    speech.enabled &&
+    (speech.source === 'browser-tts' || (speech.source === 'clone-voice' && !speech.audioUrl));
+
   // Core Frame Renderer (reusable for live preview AND export!)
   const drawFrameAt = useCallback(
     (
@@ -281,13 +478,14 @@ export default function App() {
       isSpeakingNow: boolean,
       mouthAmplitudeOverride?: number
     ) => {
-      const hasAudioEl =
-        speech.enabled &&
-        Boolean(speech.audioUrl) &&
-        speech.source !== 'browser-tts';
+      const hasAudioEl = usesAudioTrack;
 
       if (mode === 'character') {
         const progress = Math.min(1, t / Math.max(0.1, character.duration));
+        const captionProgress =
+          hasAudioEl && speech.audioDuration
+            ? Math.min(1, t / Math.max(0.1, speech.audioDuration))
+            : progress;
         const liveAmp =
           mouthAmplitudeOverride !== undefined
             ? mouthAmplitudeOverride
@@ -311,7 +509,7 @@ export default function App() {
           mouthRig: speech.enabled ? speech.mouthRig : undefined,
           mouthOpen: liveAmp,
           speechText: speech.script,
-          speechProgress: progress,
+          speechProgress: captionProgress,
           caption: speech.captions,
           captionText: speech.enabled ? speech.script : '',
           isTalking: isSpeakingNow && liveAmp > 0.08,
@@ -401,7 +599,7 @@ export default function App() {
       renderTransition(ctx, w, h, ca, cb, info.scene.transition, info.transitionT);
       return rect;
     },
-    [mode, character, speech, getOrLoadImage, resolveStoryboardAtTime]
+    [mode, character, speech, usesAudioTrack, getOrLoadImage, resolveStoryboardAtTime]
   );
 
   // Main 60fps preview animation loop
@@ -421,7 +619,7 @@ export default function App() {
           if (loop) {
             t = 0;
             lastSpokenKeyRef.current = '';
-            if (speech.enabled && speech.audioUrl && speech.source !== 'browser-tts') {
+            if (usesAudioTrack && speech.audioUrl) {
               void audioCtrlRef.current?.playAudioFrom(speech.audioUrl, 0, muted);
             }
           } else {
@@ -434,7 +632,7 @@ export default function App() {
         setCurrentTime(t);
 
         // Trigger Browser TTS cleanly when entering clip/scene
-        if (speech.enabled && speech.source === 'browser-tts' && !muted) {
+        if (usesBrowserTts && !muted) {
           if (mode === 'character') {
             const key = `char:${speech.script}`;
             if (lastSpokenKeyRef.current !== key) {
@@ -485,6 +683,8 @@ export default function App() {
     speech.source,
     speech.audioUrl,
     speech.script,
+    usesAudioTrack,
+    usesBrowserTts,
     editMouthMode,
     isExporting,
     drawFrameAt,
@@ -505,7 +705,8 @@ export default function App() {
     currentTimeRef.current = restartAt;
     lastSpokenKeyRef.current = '';
     setIsPlaying(true);
-    if (speech.enabled && speech.audioUrl && speech.source !== 'browser-tts') {
+    startMusicIfEnabled();
+    if (usesAudioTrack && speech.audioUrl) {
       void audioCtrlRef.current?.playAudioFrom(speech.audioUrl, restartAt, muted);
     }
   };
@@ -515,7 +716,8 @@ export default function App() {
     setCurrentTime(0);
     currentTimeRef.current = 0;
     setIsPlaying(true);
-    if (speech.enabled && speech.audioUrl && speech.source !== 'browser-tts') {
+    startMusicIfEnabled();
+    if (usesAudioTrack && speech.audioUrl) {
       void audioCtrlRef.current?.playAudioFrom(speech.audioUrl, 0, muted);
     }
   };
@@ -525,7 +727,7 @@ export default function App() {
     setCurrentTime(clamped);
     currentTimeRef.current = clamped;
     lastSpokenKeyRef.current = '';
-    if (isPlaying && speech.enabled && speech.audioUrl && speech.source !== 'browser-tts') {
+    if (isPlaying && usesAudioTrack && speech.audioUrl) {
       void audioCtrlRef.current?.playAudioFrom(speech.audioUrl, clamped, muted);
     }
   };
@@ -697,6 +899,7 @@ export default function App() {
     setExportError(null);
     setExportedUrl(null);
     setExportProgress(0);
+    setExportStage('rendering');
     setIsExporting(true);
     setIsPlaying(false);
     stopAllSpeech();
@@ -717,19 +920,29 @@ export default function App() {
       const videoStream = exportCanvas.captureStream(fps);
       const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
 
-      const useAudioTrack = Boolean(
-        speech.enabled && speech.audioUrl && speech.source !== 'browser-tts'
-      );
-      if (useAudioTrack && speech.audioUrl && audioCtrlRef.current) {
-        const audioStream = audioCtrlRef.current.getRecordingStream();
+      const useAudioTrack = usesAudioTrack;
+      const includeMusic = bgMusic.preset !== 'none';
+      if ((useAudioTrack || includeMusic) && audioCtrlRef.current) {
+        const audioStream = audioCtrlRef.current.getRecordingStream(includeMusic);
         if (audioStream) {
           audioStream.getAudioTracks().forEach((tr) => tracks.push(tr));
         }
-        await audioCtrlRef.current.playAudioFrom(speech.audioUrl, 0, false);
+        if (includeMusic) {
+          const out = audioCtrlRef.current.getMusicOutput();
+          if (out && bgMusicRef.current) {
+            bgMusicRef.current.attachContext(out.ctx, out.node);
+            bgMusicRef.current.start(bgMusic.preset, bgMusic.customUrl, bgMusic.volume, false);
+          }
+        }
+        if (useAudioTrack && speech.audioUrl) {
+          await audioCtrlRef.current.playAudioFrom(speech.audioUrl, 0, false);
+        }
       }
 
       const combinedStream = new MediaStream(tracks);
       const candidates = [
+        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+        'video/mp4',
         'video/webm;codecs=vp9,opus',
         'video/webm;codecs=vp8,opus',
         'video/webm;codecs=vp9',
@@ -778,6 +991,7 @@ export default function App() {
       });
 
       audioCtrlRef.current?.stopAudio();
+      bgMusicRef.current?.stop();
       recorder.stop();
 
       if (cancelExportRef.current) {
@@ -785,13 +999,35 @@ export default function App() {
         return;
       }
 
-      const blob = await donePromise;
-      const url = URL.createObjectURL(blob);
+      const rawBlob = await donePromise;
+      const rawExt: 'mp4' | 'webm' = mimeType.startsWith('video/mp4') ? 'mp4' : 'webm';
+
+      let finalBlob = rawBlob;
+      let finalExt: 'mp4' | 'webm' = rawExt;
+
+      // Transcode via local FFmpeg to universal H.264 (yuv420p) + AAC stereo MP4
+      // so Instagram Reels & YouTube Shorts accept the file directly
+      try {
+        setExportStage('converting');
+        setExportProgress(0.98);
+        finalBlob = await convertVideoToSocialMp4(rawBlob, { fps, ext: rawExt });
+        finalExt = 'mp4';
+      } catch (convErr) {
+        const msg =
+          convErr instanceof Error ? convErr.message : 'MP4 conversion unavailable.';
+        setExportError(
+          `Saved raw .${rawExt} fallback because MP4 conversion failed: ${msg}`
+        );
+      }
+
+      setExportedExt(finalExt);
+      const url = URL.createObjectURL(finalBlob);
       setExportedUrl(url);
       setExportProgress(1);
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'Export failed.');
     } finally {
+      setExportStage('rendering');
       setIsExporting(false);
     }
   };
@@ -839,6 +1075,8 @@ export default function App() {
           onUpdateCharacter={(patch) => setCharacter((p) => ({ ...p, ...patch }))}
           onSelectSampleAvatar={handleSelectSampleAvatar}
           onApplyPrompt={handleApplyPrompt}
+          onUsePromptAsScript={handleUsePromptAsScript}
+          onApplyReelPreset={handleApplyReelPreset}
           lastPromptSummary={lastPromptSummary}
           scenes={scenes}
           activeSceneId={activeSceneId}
@@ -1038,13 +1276,24 @@ export default function App() {
           onUpdateCaptions={(patch) =>
             setSpeech((p) => ({ ...p, captions: { ...p.captions, ...patch } }))
           }
+          bgMusic={bgMusic}
+          onUpdateBgMusic={(patch) => setBgMusic((p) => ({ ...p, ...patch }))}
+          onAudioTrackReady={handleAudioTrackReady}
           editMouthMode={editMouthMode}
           onToggleEditMouth={() => setEditMouthMode((v) => !v)}
-          onTestSpeak={() => {
-            if (speech.audioUrl && speech.source !== 'browser-tts') {
+          onSelectPersona={handleSelectPersona}
+          onPreviewPersona={handlePreviewPersona}
+          onTestSpeak={(overrides) => {
+            if (!overrides?.forceBrowserTts && usesAudioTrack && speech.audioUrl) {
               void audioCtrlRef.current?.playAudioFrom(speech.audioUrl, 0, false);
             } else {
-              speakBrowserText(speech.script);
+              speakBrowserText(speech.script, {
+                personaId: overrides?.personaId,
+                pitch: overrides?.pitch,
+                rate: overrides?.rate,
+                voiceURI: overrides?.voiceURI,
+                forceUnmuted: true,
+              });
             }
           }}
           cloudKeys={cloudKeys}
@@ -1079,7 +1328,9 @@ export default function App() {
         speech={speech}
         isExporting={isExporting}
         progress={exportProgress}
+        exportStage={exportStage}
         exportedUrl={exportedUrl}
+        exportedExt={exportedExt}
         exportError={exportError}
         onStartExport={handleStartExport}
         onCancelExport={() => {

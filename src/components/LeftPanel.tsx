@@ -7,6 +7,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Volume2,
   Wand2,
 } from 'lucide-react';
 import type {
@@ -31,6 +32,8 @@ interface LeftPanelProps {
   onUpdateCharacter: (patch: Partial<CharacterConfig>) => void;
   onSelectSampleAvatar: (avatar: SampleAvatar) => void;
   onApplyPrompt: (promptText: string) => void;
+  onUsePromptAsScript: (scriptText: string) => void;
+  onApplyReelPreset: () => void;
   lastPromptSummary: string;
   scenes: SceneItem[];
   activeSceneId: string | null;
@@ -49,6 +52,8 @@ export function LeftPanel({
   onUpdateCharacter,
   onSelectSampleAvatar,
   onApplyPrompt,
+  onUsePromptAsScript,
+  onApplyReelPreset,
   lastPromptSummary,
   scenes,
   activeSceneId,
@@ -146,6 +151,15 @@ export function LeftPanel({
                 </div>
               </div>
             </div>
+            {/* 1-Click 9:16 Reel / YouTube Short Setup */}
+            <button
+              type="button"
+              onClick={onApplyReelPreset}
+              className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-fuchsia-600/25 to-amber-500/20 hover:from-fuchsia-600/35 hover:to-amber-500/30 border border-fuchsia-400/40 text-fuchsia-100 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+              9:16 Reel / Short Setup (1080×1920)
+            </button>
           </div>
 
           {/* Sample Avatars */}
@@ -202,6 +216,14 @@ export function LeftPanel({
               <Sparkles className="w-3.5 h-3.5" />
               Apply Action Prompt
             </button>
+            <button
+              onClick={() => onUsePromptAsScript(character.prompt)}
+              disabled={!character.prompt.trim()}
+              className="w-full py-1.5 rounded-xl bg-white/[0.05] hover:bg-emerald-500/15 border border-white/10 hover:border-emerald-500/40 text-zinc-200 hover:text-emerald-200 text-[11px] font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-40 cursor-pointer"
+            >
+              <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+              Make Character Speak This Text
+            </button>
             {lastPromptSummary && (
               <div className="text-[11px] text-violet-200/90 bg-violet-500/10 border border-violet-500/25 rounded-lg px-2.5 py-2 leading-relaxed">
                 {lastPromptSummary}
@@ -232,12 +254,16 @@ export function LeftPanel({
           <div className="space-y-1.5 pt-1 border-t border-white/10">
             <div className="flex items-center justify-between text-xs">
               <span className="text-zinc-300 font-medium">Clip Duration</span>
-              <span className="text-violet-300 font-mono">{character.duration.toFixed(1)}s</span>
+              <span className="text-violet-300 font-mono">
+                {character.duration >= 60
+                  ? `${Math.floor(character.duration / 60)}m ${Math.round(character.duration % 60)}s`
+                  : `${character.duration.toFixed(1)}s`}
+              </span>
             </div>
             <input
               type="range"
               min={2}
-              max={20}
+              max={120}
               step={0.5}
               value={character.duration}
               onChange={(e) => onUpdateCharacter({ duration: Number(e.target.value) })}
@@ -245,8 +271,8 @@ export function LeftPanel({
             />
             <div className="flex justify-between text-[10px] text-zinc-500">
               <span>2s</span>
-              <span>10s</span>
-              <span>20s</span>
+              <span>45s</span>
+              <span>120s (2m)</span>
             </div>
           </div>
         </div>
@@ -405,7 +431,7 @@ export function LeftPanel({
               <input
                 type="range"
                 min={1.5}
-                max={12}
+                max={60}
                 step={0.5}
                 value={activeScene.duration}
                 onChange={(e) =>

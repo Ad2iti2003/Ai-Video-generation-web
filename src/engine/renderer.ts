@@ -7,6 +7,7 @@ import type {
   ParticleEffect,
   TransitionType,
 } from '../types/studio';
+import { sanitizeSpeechText } from '../utils/textUtils';
 
 export interface ImageRect {
   x: number;
@@ -599,19 +600,21 @@ function drawCaptionOverlay(
   settings: CaptionSettings,
   progress: number
 ) {
-  if (!settings.enabled || !text.trim()) return;
+  const cleanedText = sanitizeSpeechText(text);
+  if (!settings.enabled || !cleanedText) return;
 
+  const isPortrait = h > w;
   const fontSize = Math.round((settings.fontSize / 100) * Math.min(w, h) * 0.08 + 16);
-  const maxWidth = w * 0.84;
+  const maxWidth = w * (isPortrait ? 0.86 : 0.84);
 
   ctx.save();
   ctx.font =
     settings.style === 'bold-pop'
-      ? `800 ${fontSize}px "Space Grotesk", "Inter", sans-serif`
-      : `600 ${Math.round(fontSize * 0.88)}px "Inter", sans-serif`;
+      ? `800 ${fontSize}px "Noto Sans Devanagari", "Nirmala UI", "Space Grotesk", "Inter", sans-serif`
+      : `600 ${Math.round(fontSize * 0.88)}px "Noto Sans Devanagari", "Nirmala UI", "Inter", sans-serif`;
   ctx.textBaseline = 'middle';
 
-  const words = text.trim().split(/\s+/).filter(Boolean);
+  const words = cleanedText.split(/\s+/).filter(Boolean);
   const activeWordIdx = settings.karaokeHighlight
     ? Math.min(words.length - 1, Math.floor(Math.max(0, Math.min(0.999, progress)) * words.length))
     : -1;
@@ -619,21 +622,22 @@ function drawCaptionOverlay(
   // Show rolling window of words for bold-pop shorts style if text is long
   let displayWords = words;
   let windowOffset = 0;
-  if (settings.style === 'bold-pop' && words.length > 7) {
-    const chunkSize = 6;
+  const maxChunk = isPortrait ? 5 : 6;
+  if (settings.style === 'bold-pop' && words.length > maxChunk + 1) {
     const active = Math.max(0, activeWordIdx);
-    const chunkIndex = Math.floor(active / chunkSize);
-    windowOffset = chunkIndex * chunkSize;
-    displayWords = words.slice(windowOffset, windowOffset + chunkSize);
+    const chunkIndex = Math.floor(active / maxChunk);
+    windowOffset = chunkIndex * maxChunk;
+    displayWords = words.slice(windowOffset, windowOffset + maxChunk);
   }
 
   const lines = wrapTextLines(ctx, displayWords.join(' '), maxWidth);
-  const lineHeight = fontSize * 1.28;
+  const lineHeight = fontSize * 1.32;
   const totalH = lines.length * lineHeight;
 
-  let baseY = h - totalH / 2 - h * 0.095;
+  // Keep bottom captions inside Instagram Reels / YouTube Shorts safe zone on 9:16
+  let baseY = h - totalH / 2 - (isPortrait ? h * 0.14 : h * 0.095);
   if (settings.position === 'center') baseY = h * 0.55;
-  if (settings.position === 'top') baseY = totalH / 2 + h * 0.09;
+  if (settings.position === 'top') baseY = totalH / 2 + (isPortrait ? h * 0.11 : h * 0.09);
 
   if (settings.style === 'classic-bar') {
     const maxLineW = Math.max(...lines.map((l) => ctx.measureText(l).width));

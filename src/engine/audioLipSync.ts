@@ -10,6 +10,7 @@ export class AudioLipSyncController {
   private analyser: AnalyserNode | null = null;
   private freqData: Uint8Array<ArrayBuffer> | null = null;
   private mediaDest: MediaStreamAudioDestinationNode | null = null;
+  private musicBus: GainNode | null = null;
   private elementSourceMap = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
   private currentEl: HTMLAudioElement | null = null;
   private currentUrl: string | null = null;
@@ -26,8 +27,14 @@ export class AudioLipSyncController {
       this.analyser.smoothingTimeConstant = 0.4;
       this.freqData = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
       this.mediaDest = this.ctx.createMediaStreamDestination();
+      this.musicBus = this.ctx.createGain();
+      this.musicBus.gain.value = 1;
+      // Voice goes through analyser -> speakers + export stream
       this.analyser.connect(this.ctx.destination);
       this.analyser.connect(this.mediaDest);
+      // Background music bypasses voice analyser so lip-sync reacts only to speech
+      this.musicBus.connect(this.ctx.destination);
+      this.musicBus.connect(this.mediaDest);
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
@@ -97,8 +104,14 @@ export class AudioLipSyncController {
     this.smoothed = 0;
   }
 
-  getRecordingStream(): MediaStream | null {
-    if (!this.currentUrl) return null;
+  getMusicOutput(): { ctx: AudioContext; node: AudioNode } | null {
+    const ctx = this.ensureContext();
+    if (!this.musicBus) return null;
+    return { ctx, node: this.musicBus };
+  }
+
+  getRecordingStream(includeMusic = false): MediaStream | null {
+    if (!this.currentUrl && !includeMusic) return null;
     this.ensureContext();
     return this.mediaDest?.stream ?? null;
   }
@@ -124,6 +137,27 @@ export class AudioLipSyncController {
   hasActiveAudioElement(): boolean {
     return Boolean(this.currentEl && this.currentUrl);
   }
+}
+
+/**
+ * Measures the real duration (in seconds) of an audio blob/URL so clip duration
+ * and karaoke captions can auto-sync without cutting off mid-sentence.
+ */
+export function measureAudioDuration(url: string): Promise<number | null> {
+  return new Promise((resolve) => {
+    const audio = new Audio();
+    audio.preload = 'metadata';
+    const done = (val: number | null) => {
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      resolve(val && Number.isFinite(val) && val > 0 ? val : null);
+    };
+    audio.onloadedmetadata = () => done(audio.duration);
+    audio.onerror = () => done(null);
+    audio.src = url;
+    // Safety timeout in case metadata event never fires for streamed webm blobs
+    window.setTimeout(() => done(audio.duration || null), 2500);
+  });
 }
 
 /**

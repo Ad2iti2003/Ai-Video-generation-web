@@ -47,7 +47,35 @@ export type BackgroundStyle =
 
 export type MouthStyle = 'cartoon' | 'anime' | 'realistic' | 'minimal';
 export type CaptionStyle = 'bold-pop' | 'classic-bar' | 'neon-glow' | 'minimal';
-export type VoiceSource = 'browser-tts' | 'upload-audio' | 'record-mic' | 'elevenlabs';
+export type MusicPreset = 'none' | 'warm-acoustic' | 'calm-wellness' | 'soft-piano' | 'custom';
+
+export interface BackgroundMusicSettings {
+  preset: MusicPreset;
+  volume: number; // 0..1
+  customUrl: string | null;
+  customFileName: string | null;
+}
+
+export const MUSIC_LABELS: Record<MusicPreset, string> = {
+  none: 'No Music',
+  'warm-acoustic': 'Warm Acoustic',
+  'calm-wellness': 'Calm Wellness',
+  'soft-piano': 'Soft Piano',
+  custom: 'Custom Music File',
+};
+export type VoiceSource =
+  | 'browser-tts'
+  | 'upload-audio'
+  | 'record-mic'
+  | 'elevenlabs'
+  | 'clone-voice';
+export type VoicePersonaId =
+  | 'girl-child'
+  | 'boy-child'
+  | 'adult-woman'
+  | 'adult-man'
+  | 'grandmother'
+  | 'grandfather';
 
 export interface MouthRig {
   enabled: boolean;
@@ -75,9 +103,36 @@ export interface CaptionSettings {
   karaokeHighlight: boolean;
 }
 
+export interface VoiceSampleAnalysis {
+  durationSec: number;
+  medianPitchHz: number;
+  pitchRangeHz: [number, number];
+  brightnessHz: number;
+  toneLabel: 'Deep & Warm' | 'Warm' | 'Balanced' | 'Bright';
+  syllablesPerSec: number;
+  paceLabel: 'Slow' | 'Natural' | 'Brisk';
+  estimatedGender: 'female' | 'male';
+  estimatedPersona: VoicePersonaId;
+  suggestedPitch: number;
+  suggestedRate: number;
+  waveform: number[];
+  voicedRatio: number;
+}
+
+export interface VoiceSampleState {
+  sampleUrl: string;
+  fileName: string;
+  mimeType: string;
+  analysis: VoiceSampleAnalysis;
+  clonedVoiceId: string | null;
+  clonedVoiceName: string | null;
+}
+
 export interface SpeechSettings {
   enabled: boolean;
   source: VoiceSource;
+  persona: VoicePersonaId;
+  language: string;
   script: string;
   voiceURI: string;
   pitch: number;
@@ -86,6 +141,7 @@ export interface SpeechSettings {
   audioFileName: string | null;
   audioDuration: number | null;
   elevenVoiceId: string;
+  voiceSample: VoiceSampleState | null;
   captions: CaptionSettings;
   mouthRig: MouthRig;
 }

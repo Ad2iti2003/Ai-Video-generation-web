@@ -1,6 +1,9 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -35,6 +38,7 @@ loadEnvFile();
 
 const PORT = Number(process.env.PORT || 3001);
 const MAX_BODY_BYTES = 20 * 1024 * 1024; // 20MB for base64 image/audio payloads
+const MAX_VIDEO_BYTES = 200 * 1024 * 1024; // 200MB for raw video uploads to convert to MP4
 
 function getConfiguredProviders(headers = {}) {
   const falKey = headers['x-fal-key'] || process.env.FAL_KEY || '';
@@ -68,6 +72,18 @@ function sendJson(res, status, data) {
 }
 
 function readJsonBody(req) {
+  // Vercel Node serverless functions may pre-parse JSON request bodies
+  if (req.body !== undefined && req.body !== null) {
+    if (typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+      return Promise.resolve(req.body);
+    }
+    try {
+      const str = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body);
+      return Promise.resolve(str ? JSON.parse(str) : {});
+    } catch {
+      return Promise.reject(new Error('Invalid JSON request body.'));
+    }
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -296,6 +312,51 @@ async function handleStatus(req, res, url) {
   return sendJson(res, 400, { error: `Unknown provider: ${provider}` });
 }
 
+function formatElevenError(rawText, fallback) {
+  if (!rawText) return fallback;
+  try {
+    const parsed = JSON.parse(rawText);
+    return (
+      parsed?.detail?.message ||
+      (typeof parsed?.detail === 'string' ? parsed.detail : null) ||
+      parsed?.error ||
+      parsed?.message ||
+      rawText
+    );
+  } catch {
+    return rawText;
+  }
+}
+
+async function handleListVoices(req, res) {
+  const providers = getConfiguredProviders(req.headers);
+  if (!providers.elevenlabs.configured) {
+    return sendJson(res, 400, {
+      error: 'ELEVENLABS_API_KEY is not configured.',
+      missingKey: 'ELEVENLABS_API_KEY',
+    });
+  }
+  const resp = await fetch('https://api.elevenlabs.io/v1/voices', {
+    headers: { 'xi-api-key': providers.elevenlabs.key },
+  });
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    return sendJson(res, resp.status, {
+      error: formatElevenError(errText, 'Failed to fetch ElevenLabs voices.'),
+    });
+  }
+  const data = await resp.json().catch(() => ({}));
+  const voices = Array.isArray(data?.voices)
+    ? data.voices.map((v) => ({
+        id: v.voice_id,
+        name: v.name,
+        category: v.category || 'premade',
+        labels: v.labels || {},
+      }))
+    : [];
+  return sendJson(res, 200, { voices });
+}
+
 async function handleTts(req, res, body) {
   const providers = getConfiguredProviders(req.headers);
   const { text, voiceId = 'EXAVITQu4vr4xnSDxMaL' } = body;
@@ -331,7 +392,7 @@ async function handleTts(req, res, body) {
   if (!resp.ok) {
     const errText = await resp.text().catch(() => '');
     return sendJson(res, resp.status, {
-      error: errText || 'ElevenLabs synthesis failed.',
+      error: formatElevenError(errText, 'ElevenLabs synthesis failed.'),
     });
   }
 
@@ -344,7 +405,240 @@ async function handleTts(req, res, body) {
   res.end(buffer);
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleConvertMp4(req, res, url) {
+  if (process.env.VERCEL) {
+    return sendJson(res, 501, {
+      error:
+        'Server-side FFmpeg conversion runs in Local Studio (npm run dev:all). Using direct browser video export instead.',
+    });
+  }
+
+  let ffmpegPath = null;
+  try {
+    // Dynamic module name prevents serverless bundlers from tracing the local ffmpeg binary
+    const modName = 'ffmpeg' + '-static';
+    const mod = await import(modName);
+    ffmpegPath = mod.default || null;
+  } catch {
+    ffmpegPath = null;
+  }
+
+  if (!ffmpegPath) {
+    return sendJson(res, 500, {
+      error: 'FFmpeg binary is unavailable. Run npm install ffmpeg-static and restart the server.',
+    });
+  }
+
+  const fpsRaw = Number(url.searchParams.get('fps') || '30');
+  const targetFps = fpsRaw >= 50 ? 60 : 30;
+  const srcExtRaw = (url.searchParams.get('ext') || 'webm').replace(/[^a-z0-9]/gi, '').toLowerCase();
+  const srcExt = srcExtRaw === 'mp4' ? 'mp4' : 'webm';
+  const id = crypto.randomUUID();
+  const tmpDir = os.tmpdir();
+  const inputPath = path.join(tmpDir, `animvox-in-${id}.${srcExt}`);
+  const outputPath = path.join(tmpDir, `animvox-out-${id}.mp4`);
+
+  const cleanup = () => {
+    fs.rm(inputPath, { force: true }, () => {});
+    fs.rm(outputPath, { force: true }, () => {});
+  };
+
+  try {
+    await new Promise((resolve, reject) => {
+      const ws = fs.createWriteStream(inputPath);
+      let bytes = 0;
+      req.on('data', (chunk) => {
+        bytes += chunk.length;
+        if (bytes > MAX_VIDEO_BYTES) {
+          ws.destroy();
+          reject(new Error('Video too large to convert (max 200MB).'));
+          req.destroy();
+          return;
+        }
+        ws.write(chunk);
+      });
+      req.on('end', () => {
+        ws.end(() => {
+          if (bytes === 0) reject(new Error('Empty video payload.'));
+          else resolve();
+        });
+      });
+      req.on('error', (err) => {
+        ws.destroy();
+        reject(err);
+      });
+      ws.on('error', reject);
+    });
+
+    const args = [
+      '-y',
+      '-i',
+      inputPath,
+      '-vf',
+      'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+      '-c:v',
+      'libx264',
+      '-profile:v',
+      'high',
+      '-level',
+      '4.1',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '20',
+      '-pix_fmt',
+      'yuv420p',
+      '-r',
+      String(targetFps),
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-movflags',
+      '+faststart',
+      outputPath,
+    ];
+
+    await new Promise((resolve, reject) => {
+      const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      proc.stderr.on('data', (chunk) => {
+        if (stderr.length < 4000) stderr += chunk.toString('utf8');
+      });
+      proc.on('error', reject);
+      proc.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(stderr.trim().slice(-300) || `FFmpeg exited with code ${code}`));
+      });
+    });
+
+    const stat = fs.statSync(outputPath);
+    setCors(res);
+    res.writeHead(200, {
+      'Content-Type': 'video/mp4',
+      'Content-Length': stat.size,
+      'Content-Disposition': 'attachment; filename="animvox-reel-ready.mp4"',
+    });
+    const rs = fs.createReadStream(outputPath);
+    rs.on('close', cleanup);
+    rs.on('error', () => {
+      cleanup();
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: 'Failed to stream converted MP4.' });
+      }
+    });
+    rs.pipe(res);
+  } catch (err) {
+    cleanup();
+    return sendJson(res, 500, {
+      error: err instanceof Error ? err.message : 'MP4 conversion failed.',
+    });
+  }
+}
+
+async function handleCloneVoice(req, res, body) {
+  const providers = getConfiguredProviders(req.headers);
+  const {
+    audioBase64,
+    mimeType = 'audio/wav',
+    fileName = 'voice-sample.wav',
+    voiceName = 'AnimVox Custom Voice',
+    text = '',
+    existingVoiceId = '',
+  } = body;
+
+  if (!providers.elevenlabs.configured) {
+    return sendJson(res, 400, {
+      error:
+        'ELEVENLABS_API_KEY is not configured. Add it to .env or Settings → AI Cloud Keys to run neural voice cloning.',
+      missingKey: 'ELEVENLABS_API_KEY',
+    });
+  }
+
+  let voiceId = existingVoiceId || '';
+
+  if (!voiceId) {
+    if (!audioBase64) {
+      return sendJson(res, 400, { error: 'Missing short voice sample audioBase64.' });
+    }
+    const sampleBuffer = Buffer.from(audioBase64, 'base64');
+    const form = new FormData();
+    form.append('name', String(voiceName).slice(0, 60));
+    form.append('description', 'Short voice recording uploaded in AnimVox Studio');
+    form.append(
+      'files',
+      new Blob([sampleBuffer], { type: mimeType || 'audio/wav' }),
+      fileName || 'voice-sample.wav'
+    );
+
+    const addResp = await fetch('https://api.elevenlabs.io/v1/voices/add', {
+      method: 'POST',
+      headers: {
+        'xi-api-key': providers.elevenlabs.key,
+      },
+      body: form,
+    });
+    const addData = await addResp.json().catch(() => ({}));
+    if (!addResp.ok || !addData?.voice_id) {
+      return sendJson(res, addResp.status || 500, {
+        error:
+          addData?.detail?.message ||
+          addData?.detail ||
+          addData?.error ||
+          'ElevenLabs voice cloning failed. Check your plan (Instant Voice Cloning requires Starter+) and audio quality.',
+      });
+    }
+    voiceId = addData.voice_id;
+  }
+
+  if (!text || !text.trim()) {
+    return sendJson(res, 200, {
+      ok: true,
+      voiceId,
+      audioBase64: null,
+      mimeType: null,
+    });
+  }
+
+  const ttsResp = await fetch(
+    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+    {
+      method: 'POST',
+      headers: {
+        'xi-api-key': providers.elevenlabs.key,
+        'Content-Type': 'application/json',
+        Accept: 'audio/mpeg',
+      },
+      body: JSON.stringify({
+        text: text.trim(),
+        model_id: 'eleven_multilingual_v2',
+        voice_settings: { stability: 0.45, similarity_boost: 0.82 },
+      }),
+    }
+  );
+
+  if (!ttsResp.ok) {
+    const errText = await ttsResp.text().catch(() => '');
+    return sendJson(res, ttsResp.status, {
+      error: formatElevenError(errText, 'Voice cloned, but speech synthesis failed.'),
+      voiceId,
+    });
+  }
+
+  const audioBuffer = Buffer.from(await ttsResp.arrayBuffer());
+  return sendJson(res, 200, {
+    ok: true,
+    voiceId,
+    audioBase64: audioBuffer.toString('base64'),
+    mimeType: 'audio/mpeg',
+  });
+}
+
+export async function handleApiRequest(req, res) {
   try {
     if (req.method === 'OPTIONS') {
       setCors(res);
@@ -353,7 +647,8 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const url = new URL(req.url || '/', `http://localhost:${PORT}`);
+    const host = req.headers?.host || `localhost:${PORT}`;
+    const url = new URL(req.url || '/', `http://${host}`);
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
       const providers = getConfiguredProviders(req.headers);
@@ -373,6 +668,10 @@ const server = http.createServer(async (req, res) => {
       return await handleStatus(req, res, url);
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/ai/voices') {
+      return await handleListVoices(req, res);
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/ai/animate') {
       const body = await readJsonBody(req);
       return await handleAnimate(req, res, body);
@@ -388,6 +687,15 @@ const server = http.createServer(async (req, res) => {
       return await handleTts(req, res, body);
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/ai/clone-voice') {
+      const body = await readJsonBody(req);
+      return await handleCloneVoice(req, res, body);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/convert-mp4') {
+      return await handleConvertMp4(req, res, url);
+    }
+
     return sendJson(res, 404, { error: 'Not found' });
   } catch (err) {
     console.error('[AnimVox API Error]', err);
@@ -395,12 +703,19 @@ const server = http.createServer(async (req, res) => {
       error: err instanceof Error ? err.message : 'Internal server error',
     });
   }
-});
+}
 
-server.listen(PORT, () => {
-  const providers = getConfiguredProviders();
-  console.log(`AnimVox Studio API running at http://localhost:${PORT}`);
-  console.log(
-    `Configured providers: fal=${providers.fal.configured}, replicate=${providers.replicate.configured}, elevenlabs=${providers.elevenlabs.configured}, did=${providers.did.configured}`
-  );
-});
+const isDirectRun =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === __filename;
+
+if (isDirectRun) {
+  const server = http.createServer(handleApiRequest);
+  server.listen(PORT, () => {
+    const providers = getConfiguredProviders();
+    console.log(`AnimVox Studio API running at http://localhost:${PORT}`);
+    console.log(
+      `Configured providers: fal=${providers.fal.configured}, replicate=${providers.replicate.configured}, elevenlabs=${providers.elevenlabs.configured}, did=${providers.did.configured}`
+    );
+  });
+}

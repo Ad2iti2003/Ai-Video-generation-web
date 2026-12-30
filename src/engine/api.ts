@@ -74,6 +74,25 @@ export async function pollAiJob(
   return data;
 }
 
+export interface ElevenVoiceOption {
+  id: string;
+  name: string;
+  category?: string;
+}
+
+export async function fetchElevenLabsVoices(
+  keys: CloudApiKeys
+): Promise<ElevenVoiceOption[]> {
+  const resp = await fetch('/api/ai/voices', {
+    headers: buildHeaders(keys),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Could not load ElevenLabs voices.');
+  }
+  return Array.isArray(data?.voices) ? data.voices : [];
+}
+
 export async function synthesizeElevenLabs(
   text: string,
   voiceId: string,
@@ -87,6 +106,68 @@ export async function synthesizeElevenLabs(
   if (!resp.ok) {
     const data = await resp.json().catch(() => ({}));
     throw new Error(data?.error || 'ElevenLabs TTS synthesis failed.');
+  }
+  return await resp.blob();
+}
+
+export async function cloneAndSpeakVoice(
+  params: {
+    audioBase64?: string;
+    mimeType?: string;
+    fileName?: string;
+    voiceName?: string;
+    text: string;
+    existingVoiceId?: string;
+  },
+  keys: CloudApiKeys
+): Promise<{ voiceId: string; audioBlob: Blob | null }> {
+  const resp = await fetch('/api/ai/clone-voice', {
+    method: 'POST',
+    headers: buildHeaders(keys),
+    body: JSON.stringify(params),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const err = new Error(data?.error || 'Voice cloning failed.') as Error & {
+      voiceId?: string;
+    };
+    if (data?.voiceId) err.voiceId = data.voiceId;
+    throw err;
+  }
+
+  let audioBlob: Blob | null = null;
+  if (data?.audioBase64) {
+    const binary = atob(data.audioBase64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    audioBlob = new Blob([bytes], { type: data.mimeType || 'audio/mpeg' });
+  }
+
+  return {
+    voiceId: String(data.voiceId || params.existingVoiceId || ''),
+    audioBlob,
+  };
+}
+
+export async function convertVideoToSocialMp4(
+  blob: Blob,
+  options: { fps: 30 | 60; ext: 'mp4' | 'webm' }
+): Promise<Blob> {
+  const resp = await fetch(
+    `/api/convert-mp4?fps=${encodeURIComponent(String(options.fps))}&ext=${encodeURIComponent(options.ext)}`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': blob.type || 'application/octet-stream',
+      },
+      body: blob,
+    }
+  );
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({}));
+    throw new Error(data?.error || 'Could not convert video to Instagram/YouTube MP4.');
   }
   return await resp.blob();
 }

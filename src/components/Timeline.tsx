@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import { ImagePlus, Mic, Sparkles } from 'lucide-react';
 import type { CharacterConfig, SceneItem, SpeechSettings, StudioMode } from '../types/studio';
+import { getVoicePersona } from '../utils/voicePersonas';
 
 interface TimelineProps {
   mode: StudioMode;
@@ -171,9 +172,12 @@ export function Timeline({
             {speech.enabled
               ? speech.audioFileName
                 ? `Audio Track: ${speech.audioFileName}`
-                : speech.script.trim()
-                ? `Voiceover: "${speech.script.trim()}"`
-                : 'Talking enabled — enter dialogue in Voice panel'
+                : (() => {
+                    const p = getVoicePersona(speech.persona);
+                    return speech.script.trim()
+                      ? `${p.emoji} ${p.label} · "${speech.script.trim()}"`
+                      : `${p.emoji} ${p.label} selected — enter dialogue in Voice panel`;
+                  })()
               : 'Speech track muted / disabled'}
           </span>
         </div>

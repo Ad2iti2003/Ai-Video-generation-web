@@ -11,7 +11,9 @@ interface ExportModalProps {
   speech: SpeechSettings;
   isExporting: boolean;
   progress: number; // 0..1
+  exportStage?: 'rendering' | 'converting';
   exportedUrl: string | null;
+  exportedExt?: 'mp4' | 'webm';
   exportError: string | null;
   onStartExport: (options: { resolution: '720p' | '1080p'; fps: 30 | 60 }) => void;
   onCancelExport: () => void;
@@ -25,13 +27,23 @@ export function ExportModal({
   speech,
   isExporting,
   progress,
+  exportStage = 'rendering',
   exportedUrl,
+  exportedExt = 'mp4',
   exportError,
   onStartExport,
   onCancelExport,
 }: ExportModalProps) {
-  const [resolution, setResolution] = useState<'720p' | '1080p'>('720p');
+  const [resolution, setResolution] = useState<'720p' | '1080p'>(
+    aspectRatio === '9:16' ? '1080p' : '720p'
+  );
   const [fps, setFps] = useState<30 | 60>(30);
+
+  useEffect(() => {
+    if (open && aspectRatio === '9:16') {
+      setResolution('1080p');
+    }
+  }, [open, aspectRatio]);
 
   useEffect(() => {
     if (!open) return;
@@ -62,7 +74,7 @@ export function ExportModal({
             <div>
               <h3 className="text-sm font-semibold text-white">Export Animated Video</h3>
               <p className="text-[11px] text-zinc-400">
-                Renders in-browser as WebM ({outW}×{outH}, {totalDuration.toFixed(1)}s)
+                {outW}×{outH} • {totalDuration.toFixed(1)}s • H.264/AAC MP4 (Instagram & YouTube ready)
               </p>
             </div>
           </div>
@@ -131,10 +143,14 @@ export function ExportModal({
               <Loader2 className="w-9 h-9 text-violet-400 animate-spin mx-auto" />
               <div>
                 <div className="text-sm font-semibold text-white">
-                  Rendering video frames... {Math.round(progress * 100)}%
+                  {exportStage === 'converting'
+                    ? 'Converting to Instagram / YouTube MP4...'
+                    : `Rendering video frames... ${Math.round(progress * 100)}%`}
                 </div>
                 <p className="text-xs text-zinc-400 mt-1">
-                  Please keep this tab active while recording completes.
+                  {exportStage === 'converting'
+                    ? 'Encoding universal H.264 (yuv420p) + AAC stereo audio with faststart.'
+                    : 'Please keep this tab active while recording completes.'}
                 </p>
               </div>
               <div className="w-full h-2.5 rounded-full bg-white/10 overflow-hidden">
@@ -164,8 +180,12 @@ export function ExportModal({
                 />
               </div>
               <div className="flex items-center gap-2 text-xs text-emerald-300">
-                <CheckCircle2 className="w-4 h-4" />
-                Your animated video is ready to download!
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>
+                  {exportedExt === 'mp4'
+                    ? 'Ready for direct upload to Instagram Reels & YouTube Shorts (H.264 + AAC .mp4)!'
+                    : 'Your animated video is ready to download (.webm fallback).'}
+                </span>
               </div>
             </div>
           )}
@@ -208,11 +228,11 @@ export function ExportModal({
               </button>
               <a
                 href={exportedUrl}
-                download={`animvox-video-${Date.now()}.webm`}
+                download={`animvox-reel-${Date.now()}.${exportedExt}`}
                 className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1.5"
               >
                 <Download className="w-3.5 h-3.5" />
-                Download Video (.webm)
+                Download {exportedExt === 'mp4' ? 'MP4 (Reels / Shorts)' : `Video (.${exportedExt})`}
               </a>
             </>
           )}
