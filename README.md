@@ -38,3 +38,5 @@ Or run only the free browser studio:
 npm run dev
 ```
 
+live demo - https://animvox-studio.vercel.app/
+
